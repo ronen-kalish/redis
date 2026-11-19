@@ -3520,8 +3520,6 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                 } else if (is_signed && width == 8 && (v >> 63)) {
                     negative = 1;
                 }
-                c->qb_pos += 2 + width;
-
                 if (pcmd->argc >= pcmd->argv_len) {
                     pcmd->argv_len = min(pcmd->argv_len < INT_MAX/2 ? (pcmd->argv_len)*2 : INT_MAX, pcmd->argc+c->multibulklen);
                     pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*)*(pcmd->argv_len));
@@ -3556,6 +3554,10 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                                        : ull2string(buf,sizeof(buf),v);
                     o = createStringObject(buf,len);
                 }
+                /* Consume the element only now: on errors the bytes must stay in the
+                 * query buffer, so the error can be reported (IO threads release an
+                 * empty query buffer before the main thread handles the error). */
+                c->qb_pos += 2 + width;
                 size_t olen = sdslen(o->ptr);
                 (pcmd->argv)[(pcmd->argc)++] = o;
                 pcmd->argv_len_sum += olen;
