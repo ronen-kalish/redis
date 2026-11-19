@@ -2181,6 +2181,8 @@ struct redisServer {
     redisDb *db;
     dict *commands;             /* Command table */
     dict *orig_commands;        /* Command table before command renaming. */
+    struct redisCommand **commands_by_idx; /* Native commands indexed by redisCommandTable position (may hold NULLs). */
+    int commands_by_idx_len;
     aeEventLoop *el;
     rax *errors;                /* Errors table */
     int errors_enabled;         /* If true, errorstats is enabled, and we will add new errors. */
@@ -3258,6 +3260,12 @@ struct redisCommand {
                              * (not the fullname), and the value is the redisCommand structure pointer. */
     struct redisCommand *parent;
     struct RedisModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
+    /* Binary command ids (POC). */
+    int idx;                  /* Position in redisCommandTable (top-level) or in the container's
+                               * subcommands table (subcommand), see command_ids.h. Only meaningful for native commands. */
+    robj *name_obj;           /* Shared immortal string object with the declared (lowercase) name. */
+    struct redisCommand **subcommands_by_idx; /* Container only: subcommands indexed by idx (may hold NULLs). */
+    int subcommands_by_idx_len;
 };
 
 struct redisError {

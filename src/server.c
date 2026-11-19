@@ -3600,16 +3600,26 @@ int populateCommandStructure(struct redisCommand *c) {
     /* Assign the ID used for ACL. */
     c->id = ACLGetCommandID(c->fullname);
 
+    /* Shared name object, used as argv[0]/argv[1] for commands received as binary ids. */
+    c->name_obj = makeObjectShared(createObject(OBJ_STRING, sdsnew(c->declared_name)));
+
     /* Handle subcommands */
     if (c->subcommands) {
+        int nsubs = 0;
+        while (c->subcommands[nsubs].declared_name) nsubs++;
+        c->subcommands_by_idx = zcalloc(sizeof(struct redisCommand *) * nsubs);
+        c->subcommands_by_idx_len = nsubs;
+
         for (int j = 0; c->subcommands[j].declared_name; j++) {
             struct redisCommand *sub = c->subcommands+j;
+            sub->idx = j;
 
             sub->fullname = catSubCommandFullname(c->declared_name, sub->declared_name);
             if (populateCommandStructure(sub) == C_ERR)
                 continue;
 
             commandAddSubcommand(c, sub, sub->declared_name);
+            c->subcommands_by_idx[j] = sub;
         }
     }
 
@@ -3624,6 +3634,11 @@ void populateCommandTable(void) {
     int j;
     struct redisCommand *c;
 
+    int ncmds = 0;
+    while (redisCommandTable[ncmds].declared_name) ncmds++;
+    server.commands_by_idx = zcalloc(sizeof(struct redisCommand *) * ncmds);
+    server.commands_by_idx_len = ncmds;
+
     for (j = 0;; j++) {
         c = redisCommandTable + j;
         if (c->declared_name == NULL)
@@ -3631,9 +3646,11 @@ void populateCommandTable(void) {
 
         int retval1, retval2;
 
+        c->idx = j;
         c->fullname = sdsnew(c->declared_name);
         if (populateCommandStructure(c) == C_ERR)
             continue;
+        server.commands_by_idx[j] = c;
 
         retval1 = dictAdd(server.commands, sdsdup(c->fullname), c);
         /* Populate an additional dictionary that will be unaffected
