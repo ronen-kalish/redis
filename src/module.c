@@ -12325,6 +12325,7 @@ void moduleCallCommandFilters(client *c) {
         pcmd->argv = filter.argv;
         pcmd->argc = filter.argc;
         pcmd->argv_len = filter.argv_len;
+        pcmd->bin_cmd = NULL; /* argv changed, the id resolved by the parser is stale */
         preprocessCommand(c, pcmd);
 
         /* Keep the client fields we populated from the pending command in sync. */

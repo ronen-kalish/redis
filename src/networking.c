@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "command_ids.h"
 #include "atomicvar.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
@@ -3253,6 +3254,8 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
     sds *argv, aux;
     size_t querylen;
 
+    pcmd->bin_cmd = NULL;
+
     /* Search for end of line */
     newline = strchr(c->querybuf+c->qb_pos,'\n');
 
@@ -3407,6 +3410,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
     if (c->multibulklen == 0) {
         /* The pending command should have been reset */
         serverAssertWithInfo(c,NULL,pcmd->argc == 0);
+        pcmd->bin_cmd = NULL;
 
         /* Multi bulk length cannot be read without a \r\n */
         newline = strchr(c->querybuf+c->qb_pos,'\r');
@@ -3489,6 +3493,76 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
     while(c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
+            /* Binary number element: '^' <descriptor> <value>, no CRLF.
+             * descriptor bits 0-1: log2 of the width in bytes, bit 2: signed.
+             * Value is little endian. Only accepted after HELLO 4. */
+            if ((c->flags & CLIENT_BINARY_REQ) && querybuf_len > c->qb_pos &&
+                c->querybuf[c->qb_pos] == '^')
+            {
+                size_t avail = querybuf_len - c->qb_pos;
+                if (avail < 2) break;
+                unsigned char desc = c->querybuf[c->qb_pos+1];
+                if (desc & ~7) {
+                    pcmd->read_error = CLIENT_READ_INVALID_BINARY;
+                    goto readerr;
+                }
+                size_t width = (size_t)1 << (desc & 3);
+                if (avail < 2 + width) break;
+                uint64_t v = 0;
+                for (size_t b = 0; b < width; b++)
+                    v |= (uint64_t)(unsigned char)c->querybuf[c->qb_pos+2+b] << (8*b);
+                int is_signed = desc & 4;
+                int negative = 0;
+                if (is_signed && width < 8 && (v >> (8*width-1))) {
+                    v |= ~(uint64_t)0 << (8*width); /* sign extend */
+                    negative = 1;
+                } else if (is_signed && width == 8 && (v >> 63)) {
+                    negative = 1;
+                }
+                c->qb_pos += 2 + width;
+
+                if (pcmd->argc >= pcmd->argv_len) {
+                    pcmd->argv_len = min(pcmd->argv_len < INT_MAX/2 ? (pcmd->argv_len)*2 : INT_MAX, pcmd->argc+c->multibulklen);
+                    pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*)*(pcmd->argv_len));
+                }
+
+                robj *o = NULL;
+                if (pcmd->argc == 0) {
+                    /* Command id. */
+                    if (negative || v >= (uint64_t)server.commands_by_idx_len ||
+                        !server.commands_by_idx[v])
+                    {
+                        pcmd->read_error = CLIENT_READ_INVALID_BINARY;
+                        goto readerr;
+                    }
+                    pcmd->bin_cmd = server.commands_by_idx[v];
+                    o = pcmd->bin_cmd->name_obj;
+                } else if (pcmd->argc == 1 && pcmd->bin_cmd && pcmd->bin_cmd->subcommands_by_idx) {
+                    /* Subcommand id. */
+                    struct redisCommand *container = pcmd->bin_cmd;
+                    if (negative || v >= (uint64_t)container->subcommands_by_idx_len ||
+                        !container->subcommands_by_idx[v])
+                    {
+                        pcmd->read_error = CLIENT_READ_INVALID_BINARY;
+                        goto readerr;
+                    }
+                    pcmd->bin_cmd = container->subcommands_by_idx[v];
+                    o = pcmd->bin_cmd->name_obj;
+                } else {
+                    /* A plain number argument: hand it over as a decimal string. */
+                    char buf[24];
+                    int len = negative ? ll2string(buf,sizeof(buf),(long long)v)
+                                       : ull2string(buf,sizeof(buf),v);
+                    o = createStringObject(buf,len);
+                }
+                size_t olen = sdslen(o->ptr);
+                (pcmd->argv)[(pcmd->argc)++] = o;
+                pcmd->argv_len_sum += olen;
+                c->all_argv_len_sum += olen;
+                c->multibulklen--;
+                continue;
+            }
+
             newline = memchr(c->querybuf+c->qb_pos,'\r',sdslen(c->querybuf) - c->qb_pos);
             if (newline == NULL) {
                 if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
@@ -3769,6 +3843,10 @@ void handleClientReadError(client *c) {
                 "Protocol error: expected '$', got '%c'",
                 c->querybuf[c->qb_pos]);
             setProtocolError("expected $ but got something else",c);
+            break;
+        case CLIENT_READ_INVALID_BINARY:
+            addReplyError(c,"Protocol error: invalid binary number element");
+            setProtocolError("invalid binary number",c);
             break;
         case CLIENT_READ_INVALID_BUCK_LENGTH:
             addReplyError(c,"Protocol error: invalid bulk length");
@@ -5090,7 +5168,7 @@ void helloCommand(client *c) {
             return;
         }
 
-        if (ver < 2 || ver > 3) {
+        if (ver < 2 || ver > 4) {
             addReplyError(c,"-NOPROTO unsupported protocol version");
             return;
         }
@@ -5148,9 +5226,17 @@ void helloCommand(client *c) {
     /* Now that we're authenticated, set the client name. */
     if (clientname) clientSetName(c, clientname, NULL);
 
-    /* Let's switch to the specified RESP mode. */
-    if (ver) c->resp = ver;
-    addReplyMapLen(c,6 + !server.sentinel_mode);
+    /* Let's switch to the specified RESP mode. Protocol 4 is RESP3 replies plus
+     * binary number elements in requests. */
+    if (ver == 4) {
+        c->resp = 3;
+        c->flags |= CLIENT_BINARY_REQ;
+    } else if (ver) {
+        c->resp = ver;
+        c->flags &= ~CLIENT_BINARY_REQ;
+    }
+    int binary = (c->flags & CLIENT_BINARY_REQ) != 0;
+    addReplyMapLen(c,6 + !server.sentinel_mode + binary);
 
     ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"server");
     ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"redis");
@@ -5160,7 +5246,7 @@ void helloCommand(client *c) {
 
     ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"proto");
 
-    addReplyLongLong(c,c->resp);
+    addReplyLongLong(c,binary ? 4 : c->resp);
 
     ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"id");
     addReplyLongLong(c,c->id);
@@ -5177,6 +5263,12 @@ void helloCommand(client *c) {
 
     ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"modules");
     addReplyLoadedModules(c);
+
+    if (binary) {
+        /* Lets the client verify that its command ids match this server's table. */
+        ADD_REPLY_BULK_CBUFFER_STRING_CONSTANT(c,"cmdtable");
+        addReplyLongLong(c,(long long)COMMAND_TABLE_HASH);
+    }
 }
 
 /* This callback is bound to POST and "Host:" command names. Those are not

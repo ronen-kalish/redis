@@ -361,3 +361,149 @@ start_server {tags {"regression"}} {
         r read
     } {OK}
 }
+
+# Binary number elements in requests (negotiated with HELLO 4): the command
+# (and subcommand) can be sent as an index instead of a string.
+proc binary_cmd_ids {} {
+    set fd [open "src/command_ids.h" r]
+    set data [read $fd]
+    close $fd
+    set ids {}
+    foreach {m name idx nsubs subs} [regexp -all -inline {\{"([^"]+)", (\d+), (\d+), (\w+)\}} $data] {
+        dict set ids $name $idx
+    }
+    set subs {}
+    foreach {m cname body} [regexp -all -inline {binCmdSubs_(\w+)\[\] = \{([^\}]*)\}} $data] {
+        dict set subs $cname [regexp -all -inline {[^",]+} $body]
+    }
+    return [list $ids $subs]
+}
+
+proc bin_num {v width {signed 0}} {
+    set d [expr {[lsearch {1 2 4 8} $width] | ($signed ? 4 : 0)}]
+    set fmt [dict get {1 c 2 s 4 i 8 w} $width]
+    return "^[binary format c $d][binary format $fmt $v]"
+}
+
+proc bin_cmd {args} {
+    # args: list of elements, each either {bin <bytes>} or a plain string
+    set out "*[llength $args]\r\n"
+    foreach a $args {
+        if {[lindex $a 0] eq "bin"} {
+            append out [lindex $a 1]
+        } else {
+            append out "\$[string length $a]\r\n$a\r\n"
+        }
+    }
+    return $out
+}
+
+start_server {tags {"protocol network"}} {
+    lassign [binary_cmd_ids] ids subs
+    proc cid {name} {upvar ids ids; list bin [bin_num [dict get $ids $name] 2]}
+    proc sid {cname sub} {upvar subs subs; list bin [bin_num [lsearch [dict get $subs $cname] $sub] 1]}
+
+    test "HELLO 4 is accepted and reports the command table hash" {
+        reconnect
+        set res [r hello 4]
+        assert_equal 4 [dict get $res proto]
+        assert {[dict exists $res cmdtable]}
+        # HELLO 3 drops the capability, and it does not report the hash.
+        set res [r hello 3]
+        assert_equal 3 [dict get $res proto]
+        assert {![dict exists $res cmdtable]}
+    }
+
+    test "Binary elements are a protocol error without HELLO 4" {
+        reconnect
+        r write [bin_cmd [cid get] key]
+        r flush
+        assert_error "*expected '$', got '^'*" {r read}
+
+        reconnect
+        r hello 4
+        r hello 3
+        r write [bin_cmd [cid get] key]
+        r flush
+        assert_error "*expected '$', got '^'*" {r read}
+    }
+
+    test "Command and subcommand sent as binary ids" {
+        reconnect
+        r hello 4
+        set id [r client id]
+        r write [bin_cmd [cid set] key value]
+        r write [bin_cmd [cid get] key]
+        r write [bin_cmd [cid client] [sid client id]]
+        r flush
+        assert_equal OK [r read]
+        assert_equal value [r read]
+        assert_equal $id [r read]
+    }
+
+    test "Binary command ids can be mixed with strings" {
+        reconnect
+        r hello 4
+        set id [r client id]
+        r write [bin_cmd [cid client] id]
+        r write [bin_cmd client [sid client id]]
+        r write [bin_cmd GET [cid get]]
+        r flush
+        assert_equal $id [r read]
+        assert_error "*unknown subcommand*" {r read}
+        assert_equal {} [r read]
+    }
+
+    test "Binary numbers of any width are sent to commands as decimal strings" {
+        reconnect
+        r hello 4
+        foreach {width signed v} {1 0 200 2 0 60000 4 0 4000000000 8 0 12345678901234 1 1 -5 8 1 -1} {
+            r write [bin_cmd [cid set] key [list bin [bin_num $v $width $signed]]]
+            r flush
+            assert_equal OK [r read]
+            assert_equal $v [r get key]
+        }
+    }
+
+    test "Binary requests split in arbitrary places" {
+        reconnect
+        r hello 4
+        set id [r client id]
+        set req [bin_cmd [cid set] key value][bin_cmd [cid client] [sid client id]]
+        foreach ch [split $req ""] {
+            r write $ch
+            r flush
+            after 1
+        }
+        assert_equal OK [r read]
+        assert_equal $id [r read]
+    }
+
+    test "Invalid binary ids and descriptors are protocol errors" {
+        foreach req [list \
+            [bin_cmd [list bin [bin_num 60000 2]]] \
+            [bin_cmd [list bin [bin_num -1 1 1]]] \
+            [bin_cmd [cid client] [list bin [bin_num 200 1]]] \
+            [bin_cmd [list bin "^[binary format c 8]x"]]] {
+            reconnect
+            r hello 4
+            r write $req
+            r flush
+            assert_error "*invalid binary number*" {r read}
+        }
+    }
+
+    test "Binary commands in MULTI/EXEC" {
+        reconnect
+        r hello 4
+        r write [bin_cmd [cid multi]]
+        r write [bin_cmd [cid set] a b]
+        r write [bin_cmd [cid get] a]
+        r write [bin_cmd [cid exec]]
+        r flush
+        assert_equal OK [r read]
+        assert_equal QUEUED [r read]
+        assert_equal QUEUED [r read]
+        assert_equal {OK b} [r read]
+    }
+}

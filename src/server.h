@@ -494,6 +494,8 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
                                              provenance stamp (see pubsubStampCurrentUser). Fast-path
                                              hint: while unset, every subscription is owned by
                                              c->user, so ACL scans can skip the client in O(1). */
+#define CLIENT_BINARY_REQ (1ULL<<56) /* Client negotiated HELLO 4: it may send binary number
+                                        elements in requests (see processMultibulkBuffer). */
 
 /* Any flag that does not let optimize FLUSH SYNC to run it in bg as blocking client ASYNC */
 #define CLIENT_AVOID_BLOCKING_ASYNC_FLUSH (CLIENT_DENY_BLOCKING|CLIENT_MULTI|CLIENT_LUA_DEBUG|CLIENT_LUA_DEBUG_SYNC|CLIENT_MODULE)
@@ -528,6 +530,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CLIENT_READ_COMMAND_NOT_FOUND 14
 #define CLIENT_READ_BAD_ARITY 15
 #define CLIENT_READ_CROSS_SLOT 16
+#define CLIENT_READ_INVALID_BINARY 17
 
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
@@ -2951,6 +2954,8 @@ struct pendingCommand {
     size_t argv_len_sum;      /* Sum of lengths of objects in argv list. */
     unsigned long long input_bytes;
     struct redisCommand *cmd;
+    struct redisCommand *bin_cmd; /* Command (or subcommand) resolved by the parser from a binary
+                                   * id in argv[0] (or argv[1]), NULL if argv[0] was a string. */
     getKeysResult keys_result;
     long long reploff;        /* c->reploff should be set to this value when the command is processed */
     int flags;

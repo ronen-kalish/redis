@@ -4734,7 +4734,11 @@ void preprocessCommand(client *c, pendingCommand *pcmd) {
      * The previous command is either the penultimate pending command (if it exists), or c->lastcmd. */
     struct redisCommand *last_cmd = pcmd->prev ? pcmd->prev->cmd : c->lastcmd;
 
-    if (isCommandReusable(last_cmd, pcmd->argv, pcmd->argc))
+    /* A command received as a binary id was already resolved by the parser,
+     * unless it is a container whose subcommand came as a string. */
+    if (pcmd->bin_cmd && (pcmd->bin_cmd->parent || !pcmd->bin_cmd->subcommands_dict || pcmd->argc == 1))
+        pcmd->cmd = pcmd->bin_cmd;
+    else if (isCommandReusable(last_cmd, pcmd->argv, pcmd->argc))
         pcmd->cmd = last_cmd;
     else
         pcmd->cmd = lookupCommand(pcmd->argv, pcmd->argc);
