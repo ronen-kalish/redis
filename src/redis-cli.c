@@ -46,6 +46,7 @@
 #include "mt19937-64.h"
 #include "cli_commands.h"
 #include "hdr_histogram.h"
+#include "command_ids.h"
 
 #define UNUSED(V) ((void) V)
 
@@ -272,6 +273,8 @@ static struct config {
     int resp2; /* value of 1: specified explicitly with option -2 */
     int resp3; /* value of 1: specified explicitly, value of 2: implicit like --json option */
     int current_resp3; /* 1 if we have RESP3 right now in the current connection. */
+    int binary_cmds;   /* --binary-cmds: ask for HELLO 4 and send command ids as binary numbers. */
+    int binary_active; /* 1 if the current connection negotiated binary command ids. */
     int in_multi;
     int pre_multi_dbnum;
     char *server_version;
@@ -1699,10 +1702,19 @@ static int cliSwitchProto(void) {
     redisReply *reply;
     if (!config.resp3 || config.resp2) return REDIS_OK;
 
-    reply = redisCommand(context,"HELLO 3");
+    reply = redisCommand(context, config.binary_cmds ? "HELLO 4" : "HELLO 3");
     if (reply == NULL) {
         fprintf(stderr, "\nI/O error\n");
         return REDIS_ERR;
+    }
+    if (config.binary_cmds && reply->type == REDIS_REPLY_ERROR) {
+        /* Server without binary ids support, go on with strings. */
+        freeReplyObject(reply);
+        reply = redisCommand(context,"HELLO 3");
+        if (reply == NULL) {
+            fprintf(stderr, "\nI/O error\n");
+            return REDIS_ERR;
+        }
     }
 
     int result = REDIS_OK;
@@ -1723,6 +1735,12 @@ static int cliSwitchProto(void) {
         if (!strcmp(key, "version")) {
             assert(reply->element[i + 1]->type == REDIS_REPLY_STRING);
             config.server_version = sdsnew(reply->element[i + 1]->str);
+        } else if (config.binary_cmds && !strcmp(key, "cmdtable")) {
+            /* Use binary ids only if the server's command table is the one this
+             * redis-cli was built with. */
+            if (reply->element[i + 1]->type == REDIS_REPLY_INTEGER &&
+                (unsigned long long)reply->element[i + 1]->integer == COMMAND_TABLE_HASH)
+                config.binary_active = 1;
         }
     }
     freeReplyObject(reply);
@@ -1812,6 +1830,7 @@ static int cliConnect(int flags) {
 
         /* State of the current connection. */
         config.current_resp3 = 0;
+        config.binary_active = 0;
 
         /* Do AUTH, select the right DB, switch to RESP3 if needed. */
         if (cliAuth(context, config.conn_info.user, config.conn_info.auth) != REDIS_OK)
@@ -2497,6 +2516,49 @@ static void cliWaitForMessagesOrStdin(void) {
     cliRestoreTTY();
 }
 
+/* Append a binary number element: '^' <descriptor> <little endian value>. */
+static sds cliCatBinaryNum(sds buf, unsigned int v) {
+    if (v < 256) {
+        char e[3] = {'^', 0, (char)v};
+        return sdscatlen(buf,e,3);
+    } else {
+        char e[4] = {'^', 1, (char)(v & 0xff), (char)(v >> 8)};
+        return sdscatlen(buf,e,4);
+    }
+}
+
+static int binCmdIdCompare(const void *key, const void *elem) {
+    return strcasecmp((const char*)key, ((const struct binCmdId*)elem)->name);
+}
+
+/* Format a command as a RESP request where the command (and subcommand) are
+ * binary ids when known, and plain bulk strings otherwise. */
+static sds cliFormatBinaryCommand(int argc, char **argv, size_t *argvlen) {
+    sds buf = sdscatfmt(sdsempty(),"*%i\r\n",argc);
+    int j = 0;
+    const struct binCmdId *cmd = bsearch(argv[0],binCmdIds,BINCMD_IDS_COUNT,
+                                         sizeof(binCmdIds[0]),binCmdIdCompare);
+    if (cmd) {
+        buf = cliCatBinaryNum(buf,cmd->idx);
+        j = 1;
+        if (cmd->nsubs && argc > 1) {
+            for (unsigned int s = 0; s < cmd->nsubs; s++) {
+                if (!strcasecmp(argv[1],cmd->subs[s])) {
+                    buf = cliCatBinaryNum(buf,s);
+                    j = 2;
+                    break;
+                }
+            }
+        }
+    }
+    for (; j < argc; j++) {
+        buf = sdscatfmt(buf,"$%U\r\n",(unsigned long long)argvlen[j]);
+        buf = sdscatlen(buf,argv[j],argvlen[j]);
+        buf = sdscatlen(buf,"\r\n",2);
+    }
+    return buf;
+}
+
 static int cliSendCommand(int argc, char **argv, long repeat) {
     char *command = argv[0];
     size_t *argvlen;
@@ -2571,7 +2633,13 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
     /* Negative repeat is allowed and causes infinite loop,
        works well with the interval option. */
     while(repeat < 0 || repeat-- > 0) {
-        redisAppendCommandArgv(context,argc,(const char**)argv,argvlen);
+        if (config.binary_active) {
+            sds buf = cliFormatBinaryCommand(argc,argv,argvlen);
+            redisAppendFormattedCommand(context,buf,sdslen(buf));
+            sdsfree(buf);
+        } else {
+            redisAppendCommandArgv(context,argc,(const char**)argv,argvlen);
+        }
 
         if (config.monitor_mode) {
             do {
@@ -2671,6 +2739,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.dbnum = 0;
                 config.conn_info.input_dbnum = 0;
                 config.current_resp3 = 0;
+                config.binary_active = 0;
                 if (config.pubsub_mode && config.push_output) {
                     redisSetPushCallback(context, cliPushHandler);
                 }
@@ -3139,6 +3208,9 @@ static int parseOptions(int argc, char **argv) {
             config.resp2 = 1;
         } else if (!strcmp(argv[i],"-3")) {
             config.resp3 = 1;
+        } else if (!strcmp(argv[i],"--binary-cmds")) {
+            config.binary_cmds = 1;
+            if (!config.resp3) config.resp3 = 2;
         } else if (!strcmp(argv[i],"--show-pushes") && !lastarg) {
             char *argval = argv[++i];
             if (!strncasecmp(argval, "n", 1)) {
@@ -3325,6 +3397,7 @@ static void usage(int err) {
 "  --name <name>      Set the client name.\n"
 "  -2                 Start session in RESP2 protocol mode.\n"
 "  -3                 Start session in RESP3 protocol mode.\n"
+"  --binary-cmds      Send commands and subcommands as binary ids (HELLO 4).\n"
 "  -x                 Read last argument from STDIN (see example below).\n"
 "  -X                 Read <tag> argument from STDIN (see example below).\n"
 "  -d <delimiter>     Delimiter between response bulks for raw formatting (default: \\n).\n"

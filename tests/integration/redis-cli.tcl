@@ -536,6 +536,14 @@ start_server {tags {"cli"}} {
         assert_equal \{\"K\\\\x00\\\\x01ey\":\"V\\\\x00\\\\x01alue\"\} [run_cli --quoted-json hgetall npkey]
     }
 
+    test_nontty_cli "Send commands and subcommands as binary ids with --binary-cmds" {
+        assert_equal {OK} [run_cli --binary-cmds set binkey binval]
+        assert_equal {binval} [run_cli --binary-cmds get binkey]
+        assert_equal {binkey} [run_cli --binary-cmds keys binkey]
+        assert_match {*port*} [run_cli --binary-cmds config get port]
+        assert_match {*unknown command*} [run_cli --binary-cmds nosuchcmd]
+    }
+
     test_nontty_cli "Status reply" {
         assert_equal "OK" [run_cli set key bar]
         assert_equal "bar" [r get key]

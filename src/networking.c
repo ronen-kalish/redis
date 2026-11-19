@@ -2185,6 +2185,7 @@ void clearClientConnectionState(client *c) {
 #else
     c->resp = 2;
 #endif
+    c->flags &= ~CLIENT_BINARY_REQ;
 
     /* Clear Pub/Sub state before resetting the ACL identity below. A still-NULL
      * subscription is "owned by the current user", so once clientSetDefaultAuth()
